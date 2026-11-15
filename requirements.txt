@@ -1,0 +1,14 @@
+langchain
+langchain-core
+langchain-community
+langchain-tavily
+langchain-google-genai
+langgraph
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+pydantic>=2
+typing-extensions
+langgraph-cli[inmem]
+langchain-nvidia-ai-endpoints
+langgraph-api
+colorama
