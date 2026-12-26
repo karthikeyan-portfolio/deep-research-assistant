@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import requests
 from app.config import get_settings
@@ -9,9 +10,12 @@ settings = get_settings()
 
 TAVILY_URL = "https://api.tavily.com/search"
 
-def search_tavily(query: str) -> dict:
-    """Search Tavily and request extracted page content."""
+def make_source_id(url: str) -> str:
+    digest = hashlib.sha256((url).encode("utf-8")).hexdigest()[:10]
+    return f"S-{digest}"
 
+def search_tavily(query: str) -> dict:
+    
     if not query or not query.strip():
         raise ValueError("Search query cannot be empty.")
 
@@ -49,6 +53,7 @@ def retrieve_documents(query: str) -> tuple[list[SourceDocument], RetrievalStatu
                     continue
                 documents.append(
                     SourceDocument(
+                        source_id=make_source_id(url),
                         title=validated.title or url,
                         url=validated.url,
                         content=content[: settings.max_page_content],
@@ -64,7 +69,7 @@ def retrieve_documents(query: str) -> tuple[list[SourceDocument], RetrievalStatu
             reverse=True,
         )
 
-        return documents, RetrievalStatus(status="success")
+        return documents, RetrievalStatus(status="success", result_count=len(documents),)
 
     except Exception:
         logger.exception("Research retrieval failed.")
@@ -72,4 +77,5 @@ def retrieve_documents(query: str) -> tuple[list[SourceDocument], RetrievalStatu
         return [], RetrievalStatus(
             status="failed",
             error="The search provider could not complete retrieval.",
+            result_count=0,
         )

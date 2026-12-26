@@ -1,6 +1,10 @@
 import re
+import logging
 from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
@@ -33,6 +37,7 @@ from app.prompts import (
 TIMESTAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 MAX_TOPIC_LENGTH = 80
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 def generate_question(state: InterviewState):
@@ -49,14 +54,12 @@ def generate_question(state: InterviewState):
         ] + state["messages"]
     )
 
-    return {
-        "interview_complete": result.is_complete,
-        "messages": (
-            [AIMessage(content=result.question)]
-            if result.question.strip()
-            else []
-        ),
-    }
+    question = result.question.strip()
+    complete = result.is_complete or not question
+    updates: dict[str, Any] = {"interview_complete": complete}
+    if question and not complete:
+        updates["messages"] = [AIMessage(content=question, name="analyst")]
+    return updates
 
 def generate_search_query(state: InterviewState):
 
@@ -67,9 +70,25 @@ def generate_search_query(state: InterviewState):
         ] + state["messages"]
     )
 
+    query = " ".join(result.search_query.split()).strip()
+    previous_queries = {item.casefold() for item in state.get("query_history", [])}
+
+    if not query or query.casefold() in previous_queries:
+        logger.info("Stopping analyst interview because the generated query repeated.")
+        return {
+            "search_query": "",
+            "interview_complete": True,
+        }
+
     return {
-        "search_query": result.search_query.strip()
+        "search_query": query,
+        "query_history": [query],
     }
+
+def route_after_query(state: InterviewState) -> str:
+    if state.get("interview_complete") or not state.get("search_query", "").strip():
+        return "save_interview"
+    return "search_web"
 
 def search_web(state: InterviewState):
 
@@ -77,12 +96,28 @@ def search_web(state: InterviewState):
         state["search_query"]
     )
 
+    existing_ids = {
+        item.get("source_id")
+        for item in state.get("context", [])
+        if item.get("source_id")
+    }
+    new_documents = [
+        document.model_dump(mode="json")
+        for document in documents
+        if document.source_id not in existing_ids
+    ]
+
+    no_progress_count = (
+        state.get("no_progress_count", 0) + 1 if not new_documents else 0
+    )
+
+    status_data = status.model_dump(mode="json")
+    status_data["new_source_count"] = len(new_documents)
+
     return {
-        "context": [
-            document.model_dump(mode="json")
-            for document in documents
-        ],
-        "retrieval_status": status.model_dump(mode="json"),
+        "context": new_documents,
+        "retrieval_status": status_data,
+        "no_progress_count": no_progress_count,
     }
 
 def generate_answer(state: InterviewState):
@@ -114,6 +149,8 @@ def generate_answer(state: InterviewState):
             "Do not interpret this as evidence that "
             "no information exists."
         )
+    elif retrieval_status.get("status") == "empty":
+        context += "\n\nLatest retrieval returned no usable documents."
 
     system_message = ANSWER_PROMPT.format(
         persona=state["analyst"].persona,
@@ -147,19 +184,17 @@ def write_section(state: InterviewState):
 
     documents = state["context"]
 
-    context = "\n\n".join(
-        [
+    if documents:
+        context = "\n\n".join(
             (
-                f"[{index}] {document['title']}\n"
+                f"[{document['source_id']}] {document['title']}\n"
                 f"URL: {document['url']}\n"
                 f"Content: {document['content']}"
             )
-            for index, document in enumerate(
-                documents,
-                start=1,
-            )
-        ]
-    )
+            for document in documents
+        )
+    else:
+        context = "No usable sources were retrieved for this analyst."
 
     system_message = SECTION_PROMPT.format(
         topic=state["topic"],
@@ -168,15 +203,16 @@ def write_section(state: InterviewState):
         context=context,
     )
 
-    section = llm.invoke(
-        [
-            SystemMessage(content=system_message)
-        ]
-    )
+    section = llm.invoke([SystemMessage(content=system_message)])
 
+    unique_sources = {
+        item["source_id"]: item
+        for item in documents
+        if item.get("source_id")
+    }
     return {
         "sections": [section.content],
-        "sources": documents,
+        "sources": list(unique_sources.values()),
     }
 
 def route_after_question(state: InterviewState):
@@ -187,13 +223,16 @@ def route_after_question(state: InterviewState):
     return "generate_search_query"
 
 def route_after_answer(state: InterviewState):
-    """Check whether the maximum interview turns are reached."""
-
-    expert_responses = len(
-        [m for m in state["messages"] if isinstance(m, AIMessage) and m.name == "expert"]
+    expert_responses = sum(
+        1
+        for message in state["messages"]
+        if isinstance(message, AIMessage) and message.name == "expert"
     )
 
-    if expert_responses >= state["max_num_turns"]:
+    if (
+        expert_responses >= state["max_num_turns"]
+        or state.get("no_progress_count", 0) >= settings.max_no_progress_turns
+    ):
         return "save_interview"
 
     return "generate_question"
@@ -201,6 +240,9 @@ def route_after_answer(state: InterviewState):
 def create_analysts(state: ResearchGraphState):
 
     max_analysts = state.get("max_analysts", settings.max_analysts)
+
+    if not 1 <= max_analysts <= 5:
+        raise ValueError("max_analysts must be between 1 and 5.")
 
     structured_llm = llm.with_structured_output(Perspectives)
 
@@ -260,6 +302,9 @@ def human_feedback(state: ResearchGraphState):
 
 def initiate_all_interviews(state: ResearchGraphState):
     
+    analysts = state.get("analysts", [])
+    if not analysts:
+        raise ValueError("Cannot start research without at least one analyst.")
     topic = state["topic"]
 
     return [
@@ -278,13 +323,16 @@ def initiate_all_interviews(state: ResearchGraphState):
                     )
                 ],
                 "context": [],
+                "query_history": [],
+                "no_progress_count": 0,
+                "retrieval_status": {"status": "empty"},
                 "sections": [],
                 "sources": [],
                 "interview_complete": False,
                 "search_query": "",
             },
         )
-        for analyst in state["analysts"]
+        for analyst in analysts
     ]
 
 
@@ -413,16 +461,17 @@ def _slugify(text: str, max_length: int = MAX_TOPIC_LENGTH) -> str:
 
 
 def save_report(state: ResearchGraphState):
-    topic = state["topic"]
-    report = state["final_report"]
-    output_dir = settings.artifacts_dir
-    directory = Path(output_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(settings.artifacts_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().strftime(TIMESTAMP_FORMAT)
-    path = directory / f"{_slugify(topic)}_{timestamp}.md"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    unique_suffix = uuid.uuid4().hex[:8]
+    filename = f"{_slugify(state['topic'])}_{timestamp}_{unique_suffix}.md"
+    destination = output_dir / filename
+    temporary = destination.with_suffix(".md.tmp")
 
-    path.write_text(report, encoding="utf-8")
-    
-    print(f"Report saved to: {path}")
-    return {"artifact_path": str(path)}
+    temporary.write_text(state["final_report"], encoding="utf-8")
+    temporary.replace(destination)
+
+    logger.info("Research report saved: %s", destination)
+    return {"artifact_path": str(destination)}

@@ -1,14 +1,14 @@
 import operator
-from typing import Annotated, Optional
+from typing import Annotated, Literal
 from typing_extensions import TypedDict
 from pydantic import BaseModel, Field, HttpUrl
 from langgraph.graph import MessagesState
 
 class Analyst(BaseModel):
-    name: str = Field(min_length=2)
-    affiliation: str
-    role: str
-    description: str
+    name: str = Field(min_length=2, max_length=80)
+    affiliation: str = Field(min_length=2, max_length=160)
+    role: str = Field(min_length=2, max_length=120)
+    description: str = Field(min_length=10, max_length=1000)
 
     @property
     def persona(self) -> str:
@@ -36,14 +36,17 @@ class SearchResult(BaseModel):
     score: float = Field(default=0.0, ge=0.0)
 
 class SourceDocument(BaseModel):
+    source_id: str
     title: str
     url: HttpUrl
     content: str
     score: float = 0.0
 
 class RetrievalStatus(BaseModel):
-    status: str = "success"
-    error: Optional[str] = None
+    status: Literal["success", "empty", "failed"] = "empty"
+    error: str | None = None
+    result_count: int = 0
+    new_source_count: int = 0
 
 class ResearchGraphState(TypedDict):
     topic: str
@@ -65,8 +68,10 @@ class InterviewState(MessagesState):
     max_num_turns: int
     interview_complete: bool
     search_query: str
+    query_history: Annotated[list[str], operator.add]
     context: Annotated[list[dict], operator.add]
     retrieval_status: dict
+    no_progress_count: int
     interview: str
     sections: list[str]
     sources: list[dict]

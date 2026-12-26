@@ -1,14 +1,15 @@
 from langgraph.graph import StateGraph, START, END
 from app.schemas import InterviewState, InterviewOutput
 from app.nodes import (
+    generate_answer,
     generate_question,
     generate_search_query,
-    search_web,
-    generate_answer,
-    save_interview,
-    write_section,
-    route_after_question,
     route_after_answer,
+    route_after_query,
+    route_after_question,
+    save_interview,
+    search_web,
+    write_section,
 )
 
 def build_interview_graph():
@@ -26,20 +27,18 @@ def build_interview_graph():
     builder.add_conditional_edges(
         "generate_question",
         route_after_question,
-        [
-            "save_interview",
-            "generate_search_query",
-        ],
+        ["save_interview", "generate_search_query"],
     )
-    builder.add_edge("generate_search_query", "search_web")
+    builder.add_conditional_edges(
+        "generate_search_query",
+        route_after_query,
+        ["save_interview", "search_web"],
+    )
     builder.add_edge("search_web", "generate_answer")
     builder.add_conditional_edges(
         "generate_answer",
         route_after_answer,
-        [
-            "save_interview",
-            "generate_question",
-        ],
+        ["save_interview", "generate_question"],
     )
     builder.add_edge("save_interview", "write_section")
     builder.add_edge("write_section", END)
